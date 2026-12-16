@@ -7,18 +7,23 @@ WebSocket-এ পাঠায়; সার্ভার faster-whisper (CTransla
 
 প্রোটোকল (`/ws`):
   সংযোগ হলে সার্ভার পাঠায়:  {"type": "ready", "model": ..., "device": ...}
-  ক্লায়েন্ট পাঠায়:          বাইনারি WAV (16 kHz mono 16-bit PCM)
-  সার্ভার ফেরত দেয়:          {"type": "text", "text": "...", "ms": 123}
+  ক্লায়েন্ট পাঠায় (টেক্সট):  {"type": "ref", "text": "<প্রত্যাশিত আয়াত>"}  — ঐচ্ছিক
+  ক্লায়েন্ট পাঠায় (বাইনারি):  WAV (16 kHz mono 16-bit PCM)
+  সার্ভার ফেরত দেয়:          {"type": "text", "text": "...", "ms": 123, "raw": "..."}
   ত্রুটি হলে:                {"type": "error", "message": "..."}
 
-`/health` — {"ok": true, "model": ..., "device": ...}
+`ref` পাওয়া গেলে ও ASR_LLM_KEY সেট থাকলে শোনা টেক্সট LLM দিয়ে ঠিক করা হয়।
+
+`/health` — {"ok": true, "model": ..., "device": ..., "llm": {...}}
 """
 
 from __future__ import annotations
 
 import io
+import json
 import os
 import time
+import urllib.request
 import wave
 
 import ctranslate2
@@ -35,6 +40,13 @@ COMPUTE_TYPE = os.getenv("ASR_COMPUTE", "")
 CPU_THREADS = int(os.getenv("ASR_THREADS", "1"))
 LANGUAGE = os.getenv("ASR_LANGUAGE", "ar")
 MIN_SAMPLES = int(os.getenv("ASR_MIN_SAMPLES", "3200"))  # 0.2 সেকেন্ডের নিচে বাদ
+
+# --- ঐচ্ছিক LLM কারেকশন (OpenAI-সমর্থ endpoint) ---
+LLM_URL = os.getenv("ASR_LLM_URL", "https://tokenharbor.ai/v1").rstrip("/")
+LLM_KEY = os.getenv("ASR_LLM_KEY", "").strip()
+LLM_MODEL = os.getenv("ASR_LLM_MODEL", "deepseek-v4.1-flash:free")
+LLM_TIMEOUT = float(os.getenv("ASR_LLM_TIMEOUT", "20"))
+LLM_ENABLED = os.getenv("ASR_LLM", "1" if LLM_KEY else "0") != "0" and bool(LLM_KEY)
 
 _model: WhisperModel | None = None
 
@@ -109,6 +121,7 @@ def health() -> dict:
         "device": _active_device,
         "compute": _active_compute,
         "threads": CPU_THREADS,
+        "llm": {"enabled": LLM_ENABLED, "model": LLM_MODEL if LLM_ENABLED else None},
     }
 
 
@@ -146,24 +159,79 @@ def _transcribe(data: bytes) -> str:
     return " ".join(segment.text.strip() for segment in segments).strip()
 
 
+_LLM_SYSTEM = (
+    "You fix Quran recitation ASR. Given the correct reference passage and the raw "
+    "heard ASR text, output ONLY the words that were actually heard, with their "
+    "spelling/diacritics corrected to match the reference. Never add words that were "
+    "not heard; omit anything not heard. Reply with the corrected Arabic text only — "
+    "no explanation, no quotes."
+)
+
+
+def _llm_correct(heard: str, reference: str) -> str:
+    """শোনা টেক্সটকে reference-এর সাথে মিলিয়ে বানান/হরকত ঠিক করে (একটি Chat Completion)।"""
+    payload = {
+        "model": LLM_MODEL,
+        "messages": [
+            {"role": "system", "content": _LLM_SYSTEM},
+            {"role": "user", "content": f"reference:\n{reference}\n\nheard:\n{heard}"},
+        ],
+        "temperature": 0,
+        "max_tokens": 400,
+    }
+    request = urllib.request.Request(
+        f"{LLM_URL}/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {LLM_KEY}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=LLM_TIMEOUT) as response:
+        data = json.load(response)
+    return (data["choices"][0]["message"].get("content") or "").strip()
+
+
 @app.websocket("/ws")
 async def transcribe_socket(ws: WebSocket) -> None:
     await ws.accept()
     await ws.send_json({"type": "ready", "model": MODEL_NAME, "device": _active_device})
+    reference = ""
 
     while True:
         message = await ws.receive()
         if message.get("type") == "websocket.disconnect":
             break
 
+        text_frame = message.get("text")
+        if text_frame:
+            try:
+                control = json.loads(text_frame)
+            except (ValueError, TypeError):
+                continue
+            if control.get("type") == "ref":
+                reference = (control.get("text") or "").strip()
+                print(f"[asr] রেফারেন্স সেট — {len(reference)} অক্ষর", flush=True)
+            continue
+
         data = message.get("bytes")
         if not data:
-            continue  # টেক্সট/কিপ-অ্যালাইভ উপেক্ষা
+            continue
 
         started = time.perf_counter()
         try:
             text = await run_in_threadpool(_transcribe, data)
+            corrected = text
+            if text and reference and LLM_ENABLED:
+                try:
+                    corrected = await run_in_threadpool(_llm_correct, text, reference) or text
+                except Exception as exc:  # noqa: BLE001 - LLM ব্যর্থ হলেও কাঁচা টেক্সট দিই
+                    print(f"[asr] LLM কারেকশন ব্যর্থ: {exc}", flush=True)
             elapsed_ms = round((time.perf_counter() - started) * 1000)
-            await ws.send_json({"type": "text", "text": text, "ms": elapsed_ms})
+            print(f"[asr] {_active_device} {elapsed_ms}ms -> {corrected!r}", flush=True)
+            await ws.send_json(
+                {"type": "text", "text": corrected, "ms": elapsed_ms, "raw": text}
+            )
         except Exception as exc:  # noqa: BLE001 - ক্লায়েন্টকে সব ত্রুটি জানাই
             await ws.send_json({"type": "error", "message": str(exc)})

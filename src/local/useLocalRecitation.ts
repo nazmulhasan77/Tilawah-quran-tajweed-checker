@@ -178,6 +178,17 @@ export function useLocalRecitation() {
     socket?.close();
   }, []);
 
+  /** সার্ভারে প্রত্যাশিত আয়াতের পাঠ পাঠায়, যাতে LLM শোনা টেক্সট ঠিক করতে পারে। */
+  const sendServerRef = useCallback(
+    (text: string) => {
+      const socket = serverSocketRef.current;
+      if (!socket || socket.readyState !== WebSocket.OPEN) return;
+      socket.send(JSON.stringify({ type: "ref", text }));
+      appendLog(`আয়াত-রেফারেন্স সার্ভারে পাঠানো হয়েছে (${text.length} অক্ষর)`);
+    },
+    [appendLog],
+  );
+
   const stopAudioCapture = useCallback(() => {
     const { source, processor, mute } = nodesRef.current;
     source?.disconnect();
@@ -342,7 +353,13 @@ export function useLocalRecitation() {
           });
 
         socket.addEventListener("message", (event) => {
-          let payload: { type?: string; text?: string; message?: string; model?: string };
+          let payload: {
+            type?: string;
+            text?: string;
+            raw?: string;
+            message?: string;
+            model?: string;
+          };
           try {
             payload = JSON.parse(String(event.data));
           } catch {
@@ -357,8 +374,14 @@ export function useLocalRecitation() {
           }
           const pending = serverPendingRef.current.shift();
           if (!pending) return;
-          if (payload.type === "text") pending.resolve({ text: payload.text ?? "" });
-          else if (payload.type === "error") {
+          if (payload.type === "text") {
+            const corrected = payload.text ?? "";
+            const raw = payload.raw?.trim();
+            if (raw && corrected.trim() && raw !== corrected.trim()) {
+              appendLog(`ASR → LLM ঠিক করেছে: ${raw} ⇒ ${corrected.trim()}`, "success");
+            }
+            pending.resolve({ text: corrected });
+          } else if (payload.type === "error") {
             pending.reject(new Error(payload.message ?? "সার্ভার ত্রুটি"));
           }
         });
@@ -466,6 +489,10 @@ export function useLocalRecitation() {
         const transcriber = await loadEngine(options);
         if (!transcriber) throw new Error("ইঞ্জিন লোড হয়নি।");
 
+        if (mode === "server") {
+          sendServerRef(expected.map((word) => word.text).join(" "));
+        }
+
         await startAudioCapture();
         setStatus("recording");
         publishFeedback();
@@ -490,6 +517,7 @@ export function useLocalRecitation() {
       closeServer,
       loadEngine,
       publishFeedback,
+      sendServerRef,
       startAudioCapture,
       stopAudioCapture,
       transcribeOnce,
