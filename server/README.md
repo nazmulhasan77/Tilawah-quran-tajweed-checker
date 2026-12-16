@@ -4,7 +4,7 @@
 VPS-এ (CPU) চলে, তাই প্রতি-অনুরোধে API বিল নেই।
 
 - মডেল: `OdyAsh/faster-whisper-base-ar-quran` (CTranslate2, কুরআনের জন্য ফাইন-টিউনড)
-- ইনফারেন্স: `faster-whisper` (CPU, int8)
+- ইনফারেন্স: `faster-whisper` — CPU (int8) বা Apple GPU/MPS (float16); `ASR_DEVICE` দিয়ে বেছে নিন
 - পরিবহন: WebSocket `/ws` — ক্লায়েন্ট WAV জানালা পাঠায়, সার্ভার টেক্সট ফেরত দেয়
 - শব্দ মেলানো/রং করা ব্রাউজারেই হয় (এই সার্ভিস শুধু ট্রান্সক্রিপ্ট করে)
 
@@ -50,8 +50,8 @@ curl -s http://127.0.0.1:8001/health
 | ভেরিয়েবল | ডিফল্ট | অর্থ |
 | --- | --- | --- |
 | `ASR_MODEL` | `OdyAsh/faster-whisper-base-ar-quran` | HF মডেল আইডি/লোকাল পাথ |
-| `ASR_DEVICE` | `cpu` | `cpu` বা `cuda` |
-| `ASR_COMPUTE` | `int8` | `int8` / `int8_float16` / `float32` |
+| `ASR_DEVICE` | `auto` | `cpu` / `mps` (Apple GPU) / `auto` (GPU থাকলে GPU, নইলে CPU) |
+| `ASR_COMPUTE` | (খালি) | ফাঁকা রাখলে ডিভাইস অনুযায়ী স্বয়ংক্রিয়: mps→`float16`, cpu→`int8` |
 | `ASR_THREADS` | `1` | CPU থ্রেড (এই VPS-এ ১ কোর, তাই ১) |
 | `ASR_LANGUAGE` | `ar` | ভাষা |
 

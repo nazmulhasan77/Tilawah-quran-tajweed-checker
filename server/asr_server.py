@@ -21,14 +21,17 @@ import os
 import time
 import wave
 
+import ctranslate2
 from fastapi import FastAPI, WebSocket
 from fastapi.concurrency import run_in_threadpool
 from faster_whisper import WhisperModel
 
 # --- কনফিগ (পরিবেশ ভেরিয়েবল দিয়ে বদলানো যায়) ---
 MODEL_NAME = os.getenv("ASR_MODEL", "OdyAsh/faster-whisper-base-ar-quran")
-DEVICE = os.getenv("ASR_DEVICE", "cpu")
-COMPUTE_TYPE = os.getenv("ASR_COMPUTE", "int8")
+# ASR_DEVICE: "cpu" | "mps" (Apple GPU) | "auto" (GPU থাকলে GPU, নইলে CPU)
+DEVICE = os.getenv("ASR_DEVICE", "auto")
+# ASR_COMPUTE: ফাঁকা রাখলে ডিভাইস অনুযায়ী স্বয়ংক্রিয় (mps→float16, cpu→int8)
+COMPUTE_TYPE = os.getenv("ASR_COMPUTE", "")
 CPU_THREADS = int(os.getenv("ASR_THREADS", "1"))
 LANGUAGE = os.getenv("ASR_LANGUAGE", "ar")
 MIN_SAMPLES = int(os.getenv("ASR_MIN_SAMPLES", "3200"))  # 0.2 সেকেন্ডের নিচে বাদ
@@ -36,15 +39,61 @@ MIN_SAMPLES = int(os.getenv("ASR_MIN_SAMPLES", "3200"))  # 0.2 সেকেন�
 _model: WhisperModel | None = None
 
 
+def _mps_available() -> bool:
+    """CTranslate2-এর experimental Apple Metal (MPS) ব্যাকএন্ড আছে কিনা।"""
+    try:
+        return bool(ctranslate2.get_supported_compute_types("mps"))
+    except Exception:  # noqa: BLE001 - পুরোনো বিল্ড/নন-ম্যাক
+        return False
+
+
+def _resolve_device(requested: str) -> str:
+    want = requested.strip().lower()
+    if want in ("", "auto"):
+        return "mps" if _mps_available() else "cpu"
+    if want == "mps" and not _mps_available():
+        print("[asr] MPS পাওয়া যাচ্ছে না — CPU-তে নামছি", flush=True)
+        return "cpu"
+    return want
+
+
+def _resolve_compute(device: str) -> str:
+    if COMPUTE_TYPE:
+        return COMPUTE_TYPE
+    return "float16" if device == "mps" else "int8"
+
+
+# ইমপোর্টেই ডিভাইস ঠিক করে নিই (শুধু সক্ষমতা পরীক্ষা, মডেল লোড নয়) — health/ready সঠিক দেখায়
+_active_device = _resolve_device(DEVICE)
+_active_compute = _resolve_compute(_active_device)
+
+
 def get_model() -> WhisperModel:
-    """প্রথম দরকারে একবার মডেল লোড করে (lazy)।"""
-    global _model
+    """প্রথম দরকারে একবার মডেল লোড করে (lazy)। GPU লোড ব্যর্থ হলে CPU-তে fallback।"""
+    global _model, _active_device, _active_compute
     if _model is None:
-        _model = WhisperModel(
-            MODEL_NAME,
-            device=DEVICE,
-            compute_type=COMPUTE_TYPE,
-            cpu_threads=CPU_THREADS,
+        try:
+            _model = WhisperModel(
+                MODEL_NAME,
+                device=_active_device,
+                compute_type=_active_compute,
+                cpu_threads=CPU_THREADS,
+            )
+        except Exception as exc:  # noqa: BLE001 - GPU ব্যর্থ হলে CPU নিরাপদ
+            if _active_device == "cpu":
+                raise
+            print(f"[asr] {_active_device}/{_active_compute} লোড ব্যর্থ ({exc}) — CPU-তে fallback", flush=True)
+            _active_device = "cpu"
+            _active_compute = _resolve_compute("cpu")
+            _model = WhisperModel(
+                MODEL_NAME,
+                device=_active_device,
+                compute_type=_active_compute,
+                cpu_threads=CPU_THREADS,
+            )
+        print(
+            f"[asr] মডেল প্রস্তুত — device={_active_device} compute={_active_compute} threads={CPU_THREADS}",
+            flush=True,
         )
     return _model
 
@@ -57,8 +106,8 @@ def health() -> dict:
     return {
         "ok": True,
         "model": MODEL_NAME,
-        "device": DEVICE,
-        "compute": COMPUTE_TYPE,
+        "device": _active_device,
+        "compute": _active_compute,
         "threads": CPU_THREADS,
     }
 
@@ -100,7 +149,7 @@ def _transcribe(data: bytes) -> str:
 @app.websocket("/ws")
 async def transcribe_socket(ws: WebSocket) -> None:
     await ws.accept()
-    await ws.send_json({"type": "ready", "model": MODEL_NAME, "device": DEVICE})
+    await ws.send_json({"type": "ready", "model": MODEL_NAME, "device": _active_device})
 
     while True:
         message = await ws.receive()
