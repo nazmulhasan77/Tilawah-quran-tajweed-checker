@@ -9,11 +9,19 @@ import {
   type TaggedMistake,
 } from "./nabr/tajweed";
 import { SURAHS, surahLabel, surahVerses } from "./nabr/surahs";
+import {
+  DEFAULT_LOCAL_MODEL,
+  LOCAL_MODELS,
+  useLocalRecitation,
+  type LocalDevice,
+  type LocalEngineStatus,
+} from "./local/useLocalRecitation";
 import type { NabrLanguage, QRCWord, SubstitutedWord } from "./nabr/types";
 import "./App.css";
 
 type WordRef = { chapter: number; verse: number; word: number };
 type TextOf = (word: WordRef) => string | undefined;
+type Engine = "nabr" | "local";
 
 const LANGUAGES: { value: NabrLanguage; label: string }[] = [
   { value: "ar", label: "আরবি" },
@@ -30,6 +38,19 @@ const STATUS_LABELS = {
   connected: "সংযুক্ত",
   closed: "সংযোগ বিচ্ছিন্ন",
 } as const;
+
+const LOCAL_STATUS_LABELS: Record<LocalEngineStatus, string> = {
+  idle: "নিষ্ক্রিয়",
+  loading: "মডেল লোড হচ্ছে…",
+  ready: "প্রস্তুত",
+  recording: "শুনছে",
+  error: "ত্রুটি",
+};
+
+const DEVICES: { value: LocalDevice; label: string }[] = [
+  { value: "webgpu", label: "GPU (WebGPU)" },
+  { value: "wasm", label: "CPU (WASM)" },
+];
 
 const LEGEND: { className: string; label: string }[] = [
   { className: "ayah-word--confirmed", label: "নিশ্চিত শব্দ" },
@@ -188,6 +209,7 @@ function SubstitutionList({
 }
 
 function App() {
+  const [engine, setEngine] = useState<Engine>("local");
   const [apiKey, setApiKey] = useState(import.meta.env.VITE_NABR_API_KEY ?? "");
   const [lang, setLang] = useState<NabrLanguage>("ar");
   const [mode, setMode] = useState<"position" | "search">("position");
@@ -199,9 +221,13 @@ function App() {
   const [tajweedLevel, setTajweedLevel] = useState(1);
   const [fromVerse, setFromVerse] = useState(1);
   const [toVerse, setToVerse] = useState(7);
+  const [localModel, setLocalModel] = useState(DEFAULT_LOCAL_MODEL);
+  const [localDevice, setLocalDevice] = useState<LocalDevice>("webgpu");
 
   const nabr = useNabr({ apiKey, lang });
-  const { feedback } = nabr;
+  const local = useLocalRecitation();
+  const isLocal = engine === "local";
+  const feedback = isLocal ? local.feedback : nabr.feedback;
   const connected = nabr.status === "connected";
 
   const maxVerses = surahVerses(chapter) || 1;
@@ -245,7 +271,7 @@ function App() {
   );
   const activeGroups = tajweedGroups.filter((group) => group.mistakes.length > 0);
 
-  const start = () => {
+  const startNabr = () => {
     void nabr.startRecitation({
       chapter: mode === "search" ? null : chapter,
       verse,
@@ -256,19 +282,43 @@ function App() {
     });
   };
 
+  const startLocal = () => {
+    void local.start({
+      chapter,
+      fromVerse: readerFrom,
+      toVerse: readerTo,
+      model: localModel,
+      device: localDevice,
+    });
+  };
+
   return (
     <div className="app">
       <header className="header">
         <div>
-          <h1>নাবর — কুরআন তিলাওয়াত সংশোধক</h1>
+          <h1>তিলাওয়াত — কুরআন তাজবীদ চেকার</h1>
           <p className="muted">
-            মাইক্রোফোনের অডিও সরাসরি <code>wss://api.qurani.ai/v2</code>-তে পাঠিয়ে
-            নিশ্চিত শব্দ, শোনা হচ্ছে এমন শব্দ ও তাজবীদ ভুল রিয়েল-টাইমে দেখানো হয়।
+            {isLocal ? (
+              <>
+                নিজস্ব লোকাল ইঞ্জিন — Whisper ONNX মডেল সরাসরি ব্রাউজারে (WebGPU/WASM) চলে,
+                কোনো সার্ভার বা API বিল নেই। নিশ্চিত/শোনা/বাদ শব্দ রিয়েল-টাইমে আয়াতে রং হয়ে
+                দেখায়।
+              </>
+            ) : (
+              <>
+                মাইক্রোফোনের অডিও <code>wss://api.qurani.ai/v2</code>-তে পাঠিয়ে নিশ্চিত শব্দ,
+                শোনা হচ্ছে এমন শব্দ ও তাজবীদ ভুল রিয়েল-টাইমে দেখানো হয়।
+              </>
+            )}
           </p>
         </div>
         <div className="header__actions">
-          <span className={`pill pill--${nabr.status}`}>{STATUS_LABELS[nabr.status]}</span>
-          {connected ? (
+          <span className={`pill pill--${isLocal ? local.status : nabr.status}`}>
+            {isLocal ? LOCAL_STATUS_LABELS[local.status] : STATUS_LABELS[nabr.status]}
+          </span>
+          {isLocal ? (
+            local.recording && <span className="recording">● লাইভ</span>
+          ) : connected ? (
             <button type="button" onClick={nabr.disconnect}>
               সংযোগ বিচ্ছিন্ন করুন
             </button>
@@ -280,67 +330,44 @@ function App() {
         </div>
       </header>
 
-      {nabr.errorMessage && <div className="alert">{nabr.errorMessage}</div>}
+      {(isLocal ? local.errorMessage : nabr.errorMessage) && (
+        <div className="alert">{isLocal ? local.errorMessage : nabr.errorMessage}</div>
+      )}
 
       <div className="layout">
         <section className="panel">
           <h2>সেশন</h2>
 
-          <label className="field">
-            <span>API কী</span>
-            <input
-              type="password"
-              value={apiKey}
-              placeholder="আপনার নাবর API কী"
-              onChange={(event) => setApiKey(event.target.value)}
-            />
-          </label>
-          <p className="muted small">
-            সেট থাকলে <code>VITE_NABR_API_KEY</code> থেকে পড়া হয়। কী সরাসরি ব্রাউজার
-            থেকে ব্যবহৃত হয়, তাই পেজটি গোপন রাখুন; প্রোডাকশনে নিজের সার্ভার থেকে কী তৈরি করুন।
-          </p>
-
-          <label className="field">
-            <span>বার্তার ভাষা</span>
-            <select
-              value={lang}
-              onChange={(event) => setLang(event.target.value as NabrLanguage)}
-            >
-              {LANGUAGES.map((entry) => (
-                <option key={entry.value} value={entry.value}>
-                  {entry.label}
-                </option>
-              ))}
-            </select>
-          </label>
-
           <div className="field">
-            <span>মোড</span>
+            <span>ইঞ্জিন</span>
             <div className="radios">
               <label>
                 <input
                   type="radio"
-                  name="mode"
-                  checked={mode === "position"}
-                  onChange={() => setMode("position")}
+                  name="engine"
+                  checked={isLocal}
+                  onChange={() => setEngine("local")}
                 />
-                নির্দিষ্ট অবস্থান থেকে
+                লোকাল (ফ্রি)
               </label>
               <label>
                 <input
                   type="radio"
-                  name="mode"
-                  checked={mode === "search"}
-                  onChange={() => setMode("search")}
+                  name="engine"
+                  checked={!isLocal}
+                  onChange={() => setEngine("nabr")}
                 />
-                সার্চ মোড
+                Nabr API
               </label>
             </div>
           </div>
 
           <label className="field">
             <span>সূরা</span>
-            <select value={chapter} onChange={(event) => changeChapter(Number(event.target.value))}>
+            <select
+              value={chapter}
+              onChange={(event) => changeChapter(Number(event.target.value))}
+            >
               {SURAHS.map((surah) => (
                 <option key={surah.number} value={surah.number}>
                   {surah.number}. {surah.bengali} ({surah.arabic}) — {surah.verses} আয়াত
@@ -349,110 +376,214 @@ function App() {
             </select>
           </label>
 
-          {mode === "position" ? (
-            <div className="field-grid">
+          {isLocal ? (
+            <>
               <label className="field">
-                <span>আয়াত</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={maxVerses}
-                  value={verse}
-                  onChange={(event) => setVerse(Number(event.target.value))}
-                />
+                <span>মডেল</span>
+                <select
+                  value={localModel}
+                  onChange={(event) => setLocalModel(event.target.value)}
+                >
+                  {LOCAL_MODELS.map((entry) => (
+                    <option key={entry.id} value={entry.id}>
+                      {entry.label}
+                    </option>
+                  ))}
+                </select>
               </label>
               <label className="field">
-                <span>শব্দ</span>
-                <input
-                  type="number"
-                  min={1}
-                  value={word}
-                  onChange={(event) => setWord(Number(event.target.value))}
-                />
+                <span>ডিভাইস</span>
+                <select
+                  value={localDevice}
+                  onChange={(event) => setLocalDevice(event.target.value as LocalDevice)}
+                >
+                  {DEVICES.map((entry) => (
+                    <option key={entry.value} value={entry.value}>
+                      {entry.label}
+                    </option>
+                  ))}
+                </select>
               </label>
-            </div>
+              <div className="field-grid">
+                <label className="field">
+                  <span>যে আয়াত থেকে</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={maxVerses}
+                    value={fromVerse}
+                    onChange={(event) => setFromVerse(Number(event.target.value))}
+                  />
+                </label>
+                <label className="field">
+                  <span>যে আয়াত পর্যন্ত</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={maxVerses}
+                    value={toVerse}
+                    onChange={(event) => setToVerse(Number(event.target.value))}
+                  />
+                </label>
+              </div>
+              {local.progress && <p className="muted small">{local.progress}</p>}
+              <p className="muted small">
+                প্রথমবার মডেল ডাউনলোড হবে (একবারই, ব্রাউজারে ক্যাশ হয়ে থাকে)। GPU না থাকলে
+                ডিভাইস "CPU (WASM)" বাছুন। তাজবীদ-ভুল শনাক্তকরণ পরের ধাপের কাজ — এখন শব্দ
+                মেলানো ও রং দেখানো হচ্ছে।
+              </p>
+              <div className="buttons">
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={local.recording || local.status === "loading"}
+                  onClick={startLocal}
+                >
+                  {local.status === "loading" ? "মডেল লোড হচ্ছে…" : "তিলাওয়াত শুরু করুন"}
+                </button>
+                <button type="button" disabled={!local.recording} onClick={local.stop}>
+                  থামান
+                </button>
+              </div>
+            </>
           ) : (
-            <label className="field">
-              <span>মুশাফ পৃষ্ঠা সংকেত (ঐচ্ছিক, ১–৬০৪)</span>
-              <input
-                type="number"
-                min={1}
-                max={604}
-                value={pageIndex}
-                placeholder="যেমন ৫০"
-                onChange={(event) => setPageIndex(event.target.value)}
-              />
-            </label>
+            <>
+              <label className="field">
+                <span>API কী</span>
+                <input
+                  type="password"
+                  value={apiKey}
+                  placeholder="আপনার নাবর API কী"
+                  onChange={(event) => setApiKey(event.target.value)}
+                />
+              </label>
+              <p className="muted small">
+                সেট থাকলে <code>VITE_NABR_API_KEY</code> থেকে পড়া হয়। কী সরাসরি ব্রাউজার
+                থেকে ব্যবহৃত হয়, তাই পেজটি গোপন রাখুন; প্রোডাকশনে নিজের সার্ভার থেকে কী তৈরি
+                করুন।
+              </p>
+
+              <label className="field">
+                <span>বার্তার ভাষা</span>
+                <select
+                  value={lang}
+                  onChange={(event) => setLang(event.target.value as NabrLanguage)}
+                >
+                  {LANGUAGES.map((entry) => (
+                    <option key={entry.value} value={entry.value}>
+                      {entry.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <div className="field">
+                <span>মোড</span>
+                <div className="radios">
+                  <label>
+                    <input
+                      type="radio"
+                      name="mode"
+                      checked={mode === "position"}
+                      onChange={() => setMode("position")}
+                    />
+                    নির্দিষ্ট অবস্থান থেকে
+                  </label>
+                  <label>
+                    <input
+                      type="radio"
+                      name="mode"
+                      checked={mode === "search"}
+                      onChange={() => setMode("search")}
+                    />
+                    সার্চ মোড
+                  </label>
+                </div>
+              </div>
+
+              {mode === "position" ? (
+                <div className="field-grid">
+                  <label className="field">
+                    <span>আয়াত</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={maxVerses}
+                      value={verse}
+                      onChange={(event) => setVerse(Number(event.target.value))}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>শব্দ</span>
+                    <input
+                      type="number"
+                      min={1}
+                      value={word}
+                      onChange={(event) => setWord(Number(event.target.value))}
+                    />
+                  </label>
+                </div>
+              ) : (
+                <label className="field">
+                  <span>মুশাফ পৃষ্ঠা সংকেত (ঐচ্ছিক, ১–৬০৪)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={604}
+                    value={pageIndex}
+                    placeholder="যেমন ৫০"
+                    onChange={(event) => setPageIndex(event.target.value)}
+                  />
+                </label>
+              )}
+
+              <div className="field-grid">
+                <label className="field">
+                  <span>হিফয লেভেল (১–৩)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={3}
+                    value={hafzLevel}
+                    onChange={(event) => setHafzLevel(Number(event.target.value))}
+                  />
+                </label>
+                <label className="field">
+                  <span>তাজবীদ লেভেল (১–৫)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={5}
+                    value={tajweedLevel}
+                    onChange={(event) => setTajweedLevel(Number(event.target.value))}
+                  />
+                </label>
+              </div>
+              <p className="muted small">
+                তাজবীদ লেভেল ১ — হিফয, তাজবীদ ও উচ্চারণের ভুল মূল্যায়ন করে; লেভেল ২–৫ —
+                শুধু হিফয মূল্যায়ন করে।
+              </p>
+
+              <div className="buttons">
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={!connected || nabr.recording}
+                  onClick={startNabr}
+                >
+                  তিলাওয়াত শুরু করুন
+                </button>
+                <button type="button" disabled={!nabr.recording} onClick={nabr.stopRecitation}>
+                  থামান
+                </button>
+                {nabr.recording && <span className="recording">● লাইভ</span>}
+              </div>
+            </>
           )}
-
-          <div className="field-grid">
-            <label className="field">
-              <span>হিফয লেভেল (১–৩)</span>
-              <input
-                type="number"
-                min={1}
-                max={3}
-                value={hafzLevel}
-                onChange={(event) => setHafzLevel(Number(event.target.value))}
-              />
-            </label>
-            <label className="field">
-              <span>তাজবীদ লেভেল (১–৫)</span>
-              <input
-                type="number"
-                min={1}
-                max={5}
-                value={tajweedLevel}
-                onChange={(event) => setTajweedLevel(Number(event.target.value))}
-              />
-            </label>
-          </div>
-          <p className="muted small">
-            তাজবীদ লেভেল ১ — হিফয, তাজবীদ ও উচ্চারণের ভুল মূল্যায়ন করে; লেভেল ২–৫ — শুধু
-            হিফয মূল্যায়ন করে।
-          </p>
-
-          <div className="buttons">
-            <button
-              type="button"
-              className="primary"
-              disabled={!connected || nabr.recording}
-              onClick={start}
-            >
-              তিলাওয়াত শুরু করুন
-            </button>
-            <button type="button" disabled={!nabr.recording} onClick={nabr.stopRecitation}>
-              থামান
-            </button>
-            {nabr.recording && <span className="recording">● লাইভ</span>}
-          </div>
         </section>
 
         <section className="panel panel--grow">
           <h2>তিলাওয়াত ভিউয়ার — আয়াত রং করে দেখানো</h2>
-
-          <div className="field-grid">
-            <label className="field">
-              <span>যে আয়াত থেকে</span>
-              <input
-                type="number"
-                min={1}
-                max={maxVerses}
-                value={fromVerse}
-                onChange={(event) => setFromVerse(Number(event.target.value))}
-              />
-            </label>
-            <label className="field">
-              <span>যে আয়াত পর্যন্ত</span>
-              <input
-                type="number"
-                min={1}
-                max={maxVerses}
-                value={toVerse}
-                onChange={(event) => setToVerse(Number(event.target.value))}
-              />
-            </label>
-          </div>
 
           <div className="reader-title">
             <span className="reader-title__name">{surahLabel(chapter)}</span>
@@ -485,28 +616,39 @@ function App() {
               </span>
             </div>
             <div>
-              <span className="stats__label">exit_code</span>
-              <span className="stats__value">{feedback.exitCode ?? "—"}</span>
+              <span className="stats__label">নিশ্চিত</span>
+              <span className="stats__value">{feedback.confirmed.length}</span>
             </div>
             <div>
-              <span className="stats__label">সেশন</span>
-              <span className="stats__value">{nabr.session.sessionId ?? "—"}</span>
+              <span className="stats__label">শোনা হচ্ছে</span>
+              <span className="stats__value">{feedback.pending.length}</span>
             </div>
             <div>
-              <span className="stats__label">websocket_id</span>
-              <span className="stats__value">{nabr.session.websocketId ?? "—"}</span>
+              <span className="stats__label">বাদ</span>
+              <span className="stats__value">{feedback.skipped.length}</span>
             </div>
-            <div>
-              <span className="stats__label">ক্রেডিট</span>
-              <span className="stats__value">{nabr.session.creditsBalance ?? "—"}</span>
-            </div>
-            <div>
-              <span className="stats__label">ASR কল</span>
-              <span className="stats__value">{nabr.session.asrCallCount ?? "—"}</span>
-            </div>
+            {isLocal ? (
+              <div>
+                <span className="stats__label">ইঞ্জিন</span>
+                <span className="stats__value">{localDevice}</span>
+              </div>
+            ) : (
+              <>
+                <div>
+                  <span className="stats__label">exit_code</span>
+                  <span className="stats__value">{feedback.exitCode ?? "—"}</span>
+                </div>
+                <div>
+                  <span className="stats__label">ক্রেডিট</span>
+                  <span className="stats__value">{nabr.session.creditsBalance ?? "—"}</span>
+                </div>
+              </>
+            )}
           </div>
 
-          {nabr.exitCodeLabel && <p className="muted small">{nabr.exitCodeLabel}</p>}
+          {!isLocal && nabr.exitCodeLabel && (
+            <p className="muted small">{nabr.exitCodeLabel}</p>
+          )}
           {feedback.searching && (
             <div className="badge badge--pending">
               কুরআনে স্থান খোঁজা হচ্ছে — নিচের শোনা শব্দগুলো শুধু সম্ভাব্য (কনফার্ম নয়)।
@@ -559,7 +701,11 @@ function App() {
           </div>
 
           {activeGroups.length === 0 && (
-            <p className="muted small">এখনো কোনো তাজবীদ ভুল পাওয়া যায়নি।</p>
+            <p className="muted small">
+              {isLocal
+                ? "লোকাল ইঞ্জিন এখনো তাজবীদ-ভুল বিশ্লেষণ করে না (পরের ধাপ)। উপরের নিয়মগুলো দেখানো হচ্ছে কোনগুলো আসবে।"
+                : "এখনো কোনো তাজবীদ ভুল পাওয়া যায়নি।"}
+            </p>
           )}
           {activeGroups.map((group) => (
             <TajweedGroup key={group.rule.key} group={group} textOf={textOf} />
@@ -568,11 +714,11 @@ function App() {
           <SubstitutionList items={feedback.substituted} textOf={textOf} />
 
           <h2>ইভেন্ট লগ</h2>
-          {nabr.log.length === 0 ? (
+          {(isLocal ? local.log : nabr.log).length === 0 ? (
             <p className="muted small">এখনো কোনো ইভেন্ট নেই।</p>
           ) : (
             <ul className="log">
-              {nabr.log.map((entry) => (
+              {(isLocal ? local.log : nabr.log).map((entry) => (
                 <li key={entry.id} className={`log__item log__item--${entry.tone}`}>
                   <span className="log__time">{entry.time}</span>
                   <span>{entry.text}</span>
