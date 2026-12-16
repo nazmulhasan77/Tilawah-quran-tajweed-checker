@@ -1,0 +1,153 @@
+:root {
+  --bg: #f6f6f8;
+  --panel: #ffffff;
+  --text: #21242c;
+  --muted: #6b7280;
+  --border: #e2e3e8;
+  --code-bg: #f1f1f4;
+  --accent: #1f6feb;
+  --accent-text: #ffffff;
+  --success: #17864a;
+  --success-bg: rgba(23, 134, 74, 0.1);
+  --pending: #a5670d;
+  --pending-bg: rgba(200, 140, 20, 0.14);
+  --danger: #b3261e;
+  --danger-bg: rgba(179, 38, 30, 0.1);
+  --subst: #8a4b9e;
+  --subst-bg: rgba(138, 75, 158, 0.12);
+
+  --sans: system-ui, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, Consolas, monospace;
+  --arabic: "Amiri", "Scheherazade New", "Traditional Arabic", "Times New Roman", serif;
+
+  font: 16px/1.5 var(--sans);
+  color: var(--text);
+  background: var(--bg);
+  color-scheme: light dark;
+  -webkit-font-smoothing: antialiased;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #101218;
+    --panel: #171a21;
+    --text: #e8e9ee;
+    --muted: #9aa1ad;
+    --border: #2a2e38;
+    --code-bg: #1e222b;
+    --accent: #4c8dff;
+    --success: #4ec98a;
+    --success-bg: rgba(78, 201, 138, 0.12);
+    --pending: #e3b04b;
+    --pending-bg: rgba(227, 176, 75, 0.14);
+    --danger: #f2746e;
+    --danger-bg: rgba(242, 116, 110, 0.14);
+    --subst: #c58fe0;
+    --subst-bg: rgba(197, 143, 224, 0.14);
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+}
+
+h1,
+h2 {
+  margin: 0;
+  line-height: 1.2;
+}
+
+h1 {
+  font-size: 22px;
+}
+
+h2 {
+  font-size: 15px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+p {
+  margin: 0;
+}
+
+code {
+  font-family: var(--mono);
+  font-size: 12px;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: var(--code-bg);
+}
+
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  padding: 8px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
+input,
+select {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+}
+
+input:focus,
+select:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.arabic {
+  font-family: var(--arabic);
+  font-size: 22px;
+  line-height: 1.6;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.small {
+  font-size: 12.5px;
+}
+
+.ok {
+  color: var(--success);
+}
+
+.bad {
+  color: var(--danger);
+}

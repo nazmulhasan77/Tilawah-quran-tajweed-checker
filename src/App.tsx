@@ -1,0 +1,589 @@
+import { useCallback, useMemo, useState } from "react";
+import { useNabr } from "./nabr/useNabr";
+import { useVerseTexts, verseKey } from "./nabr/quranText";
+import { QuranReader } from "./nabr/QuranReader";
+import {
+  TAJWEED_RULES,
+  groupMistakes,
+  type RuleGroup,
+  type TaggedMistake,
+} from "./nabr/tajweed";
+import { SURAHS, surahLabel, surahVerses } from "./nabr/surahs";
+import type { NabrLanguage, QRCWord, SubstitutedWord } from "./nabr/types";
+import "./App.css";
+
+type WordRef = { chapter: number; verse: number; word: number };
+type TextOf = (word: WordRef) => string | undefined;
+
+const LANGUAGES: { value: NabrLanguage; label: string }[] = [
+  { value: "ar", label: "আরবি" },
+  { value: "en", label: "ইংরেজি" },
+  { value: "es", label: "স্পেনিশ" },
+  { value: "tr", label: "তুর্কি" },
+  { value: "id", label: "ইন্দোনেশীয়" },
+  { value: "ur", label: "উর্দু" },
+];
+
+const STATUS_LABELS = {
+  idle: "নিষ্ক্রিয়",
+  connecting: "সংযোগ হচ্ছে…",
+  connected: "সংযুক্ত",
+  closed: "সংযোগ বিচ্ছিন্ন",
+} as const;
+
+const LEGEND: { className: string; label: string }[] = [
+  { className: "ayah-word--confirmed", label: "নিশ্চিত শব্দ" },
+  { className: "ayah-word--pending", label: "শোনা হচ্ছে" },
+  { className: "ayah-word--wrong", label: "তাজবীদ/হরফ ভুল" },
+  { className: "ayah-word--substituted", label: "পরিবর্তিত শব্দ" },
+  { className: "ayah-word--skipped", label: "বাদ পড়েছে" },
+];
+
+function Words({
+  words,
+  variant,
+  textOf,
+}: {
+  words: QRCWord[];
+  variant: string;
+  textOf: TextOf;
+}) {
+  if (words.length === 0) return <p className="muted small">কিছু নেই</p>;
+  return (
+    <div className="words">
+      {words.map((word, index) => {
+        const reference = `${word.chapter}:${word.verse}.${word.word}`;
+        const text = textOf(word);
+        return (
+          <span
+            key={`${reference}-${index}`}
+            className={`word word--${variant}`}
+            title={reference}
+          >
+            {text && (
+              <span className="word__arabic" dir="rtl">
+                {text}
+              </span>
+            )}
+            <span className="word__ref">{reference}</span>
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
+function MistakeItem({
+  mistake,
+  textOf,
+}: {
+  mistake: TaggedMistake;
+  textOf: TextOf;
+}) {
+  const reference = `${mistake.chapter}:${mistake.verse}.${mistake.word}`;
+  return (
+    <li className="issue">
+      <div className="issue__head">
+        <span className="issue__ref">
+          {reference} · ফোনিম {mistake.letter}
+        </span>
+        <span className="issue__tags">
+          <span className="tag tag--kind">
+            {mistake.kind === "letter" ? "হরফ" : "তাজবীদ"}
+          </span>
+          {mistake.error_code && <code className="issue__code">{mistake.error_code}</code>}
+        </span>
+      </div>
+      <div className="issue__body">
+        {mistake.speech_like && (
+          <span className="arabic" dir="rtl">
+            {mistake.speech_like}
+          </span>
+        )}
+        {textOf(mistake) && (
+          <span className="muted small">
+            প্রত্যাশিত{" "}
+            <span className="arabic" dir="rtl">
+              {textOf(mistake)}
+            </span>
+          </span>
+        )}
+      </div>
+      <p className="issue__message">{mistake.message}</p>
+    </li>
+  );
+}
+
+function TajweedGroup({ group, textOf }: { group: RuleGroup; textOf: TextOf }) {
+  if (group.mistakes.length === 0) return null;
+  return (
+    <div className="group">
+      <div className="group__title">
+        {group.rule.bengali}
+        <span className="group__latin">{group.rule.latin}</span>
+        <span className="count">{group.mistakes.length}</span>
+      </div>
+      <p className="muted small">{group.rule.description}</p>
+      <ul className="issues">
+        {group.mistakes.map((mistake, index) => (
+          <MistakeItem
+            key={`${mistake.chapter}:${mistake.verse}:${mistake.word}:${mistake.letter}:${index}`}
+            mistake={mistake}
+            textOf={textOf}
+          />
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function SubstitutionList({
+  items,
+  textOf,
+}: {
+  items: SubstitutedWord[];
+  textOf: TextOf;
+}) {
+  if (items.length === 0) return null;
+  return (
+    <div className="group">
+      <div className="group__title">
+        পরিবর্তিত শব্দ
+        <span className="count">{items.length}</span>
+      </div>
+      <ul className="issues">
+        {items.map((item) => {
+          const reference = `${item.chapter}:${item.verse}.${item.word}`;
+          const said = item.said
+            ? `${item.said.chapter}:${item.said.verse}.${item.said.word}`
+            : "কুরআনের শব্দ নয়";
+          return (
+            <li key={`${reference}:${item.speech_like}`} className="issue">
+              <div className="issue__head">
+                <span className="issue__ref">{reference}</span>
+                <span className="muted small">পড়া হয়েছে: {said}</span>
+              </div>
+              <div className="issue__body">
+                {item.speech_like && (
+                  <span className="arabic" dir="rtl">
+                    {item.speech_like}
+                  </span>
+                )}
+                {textOf(item) && (
+                  <span className="muted small">
+                    প্রত্যাশিত{" "}
+                    <span className="arabic" dir="rtl">
+                      {textOf(item)}
+                    </span>
+                  </span>
+                )}
+              </div>
+              <p className="issue__message">{item.message}</p>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
+function App() {
+  const [apiKey, setApiKey] = useState(import.meta.env.VITE_NABR_API_KEY ?? "");
+  const [lang, setLang] = useState<NabrLanguage>("ar");
+  const [mode, setMode] = useState<"position" | "search">("position");
+  const [chapter, setChapter] = useState(1);
+  const [verse, setVerse] = useState(1);
+  const [word, setWord] = useState(1);
+  const [pageIndex, setPageIndex] = useState("");
+  const [hafzLevel, setHafzLevel] = useState(1);
+  const [tajweedLevel, setTajweedLevel] = useState(1);
+  const [fromVerse, setFromVerse] = useState(1);
+  const [toVerse, setToVerse] = useState(7);
+
+  const nabr = useNabr({ apiKey, lang });
+  const { feedback } = nabr;
+  const connected = nabr.status === "connected";
+
+  const maxVerses = surahVerses(chapter) || 1;
+
+  const changeChapter = (next: number) => {
+    setChapter(next);
+    setVerse(1);
+    setWord(1);
+    setFromVerse(1);
+    setToVerse(Math.min(7, surahVerses(next) || 1));
+  };
+
+  const readerFrom = Math.min(fromVerse, toVerse, maxVerses);
+  const readerTo = Math.max(1, Math.min(Math.max(fromVerse, toVerse), maxVerses));
+
+  const referencedWords = useMemo<WordRef[]>(
+    () => [
+      ...feedback.confirmed,
+      ...feedback.pending,
+      ...feedback.skipped,
+      ...feedback.substituted,
+      ...feedback.tajweedMistakes,
+      ...feedback.letterMistakes,
+    ],
+    [feedback],
+  );
+
+  const verseKeys = useMemo(
+    () => [...new Set(referencedWords.map((entry) => verseKey(entry.chapter, entry.verse)))],
+    [referencedWords],
+  );
+  const texts = useVerseTexts(verseKeys);
+  const textOf = useCallback<TextOf>(
+    (target) => texts[verseKey(target.chapter, target.verse)]?.[target.word - 1],
+    [texts],
+  );
+
+  const tajweedGroups = useMemo(
+    () => groupMistakes(feedback.tajweedMistakes, feedback.letterMistakes),
+    [feedback.tajweedMistakes, feedback.letterMistakes],
+  );
+  const activeGroups = tajweedGroups.filter((group) => group.mistakes.length > 0);
+
+  const start = () => {
+    void nabr.startRecitation({
+      chapter: mode === "search" ? null : chapter,
+      verse,
+      word,
+      pageIndex: pageIndex === "" ? null : Number(pageIndex),
+      hafzLevel,
+      tajweedLevel,
+    });
+  };
+
+  return (
+    <div className="app">
+      <header className="header">
+        <div>
+          <h1>নাবর — কুরআন তিলাওয়াত সংশোধক</h1>
+          <p className="muted">
+            মাইক্রোফোনের অডিও সরাসরি <code>wss://api.qurani.ai/v2</code>-তে পাঠিয়ে
+            নিশ্চিত শব্দ, শোনা হচ্ছে এমন শব্দ ও তাজবীদ ভুল রিয়েল-টাইমে দেখানো হয়।
+          </p>
+        </div>
+        <div className="header__actions">
+          <span className={`pill pill--${nabr.status}`}>{STATUS_LABELS[nabr.status]}</span>
+          {connected ? (
+            <button type="button" onClick={nabr.disconnect}>
+              সংযোগ বিচ্ছিন্ন করুন
+            </button>
+          ) : (
+            <button type="button" className="primary" onClick={nabr.connect}>
+              সংযোগ করুন
+            </button>
+          )}
+        </div>
+      </header>
+
+      {nabr.errorMessage && <div className="alert">{nabr.errorMessage}</div>}
+
+      <div className="layout">
+        <section className="panel">
+          <h2>সেশন</h2>
+
+          <label className="field">
+            <span>API কী</span>
+            <input
+              type="password"
+              value={apiKey}
+              placeholder="আপনার নাবর API কী"
+              onChange={(event) => setApiKey(event.target.value)}
+            />
+          </label>
+          <p className="muted small">
+            সেট থাকলে <code>VITE_NABR_API_KEY</code> থেকে পড়া হয়। কী সরাসরি ব্রাউজার
+            থেকে ব্যবহৃত হয়, তাই পেজটি গোপন রাখুন; প্রোডাকশনে নিজের সার্ভার থেকে কী তৈরি করুন।
+          </p>
+
+          <label className="field">
+            <span>বার্তার ভাষা</span>
+            <select
+              value={lang}
+              onChange={(event) => setLang(event.target.value as NabrLanguage)}
+            >
+              {LANGUAGES.map((entry) => (
+                <option key={entry.value} value={entry.value}>
+                  {entry.label}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <div className="field">
+            <span>মোড</span>
+            <div className="radios">
+              <label>
+                <input
+                  type="radio"
+                  name="mode"
+                  checked={mode === "position"}
+                  onChange={() => setMode("position")}
+                />
+                নির্দিষ্ট অবস্থান থেকে
+              </label>
+              <label>
+                <input
+                  type="radio"
+                  name="mode"
+                  checked={mode === "search"}
+                  onChange={() => setMode("search")}
+                />
+                সার্চ মোড
+              </label>
+            </div>
+          </div>
+
+          <label className="field">
+            <span>সূরা</span>
+            <select value={chapter} onChange={(event) => changeChapter(Number(event.target.value))}>
+              {SURAHS.map((surah) => (
+                <option key={surah.number} value={surah.number}>
+                  {surah.number}. {surah.bengali} ({surah.arabic}) — {surah.verses} আয়াত
+                </option>
+              ))}
+            </select>
+          </label>
+
+          {mode === "position" ? (
+            <div className="field-grid">
+              <label className="field">
+                <span>আয়াত</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={maxVerses}
+                  value={verse}
+                  onChange={(event) => setVerse(Number(event.target.value))}
+                />
+              </label>
+              <label className="field">
+                <span>শব্দ</span>
+                <input
+                  type="number"
+                  min={1}
+                  value={word}
+                  onChange={(event) => setWord(Number(event.target.value))}
+                />
+              </label>
+            </div>
+          ) : (
+            <label className="field">
+              <span>মুশাফ পৃষ্ঠা সংকেত (ঐচ্ছিক, ১–৬০৪)</span>
+              <input
+                type="number"
+                min={1}
+                max={604}
+                value={pageIndex}
+                placeholder="যেমন ৫০"
+                onChange={(event) => setPageIndex(event.target.value)}
+              />
+            </label>
+          )}
+
+          <div className="field-grid">
+            <label className="field">
+              <span>হিফয লেভেল (১–৩)</span>
+              <input
+                type="number"
+                min={1}
+                max={3}
+                value={hafzLevel}
+                onChange={(event) => setHafzLevel(Number(event.target.value))}
+              />
+            </label>
+            <label className="field">
+              <span>তাজবীদ লেভেল (১–৫)</span>
+              <input
+                type="number"
+                min={1}
+                max={5}
+                value={tajweedLevel}
+                onChange={(event) => setTajweedLevel(Number(event.target.value))}
+              />
+            </label>
+          </div>
+          <p className="muted small">
+            তাজবীদ লেভেল ১ — হিফয, তাজবীদ ও উচ্চারণের ভুল মূল্যায়ন করে; লেভেল ২–৫ — শুধু
+            হিফয মূল্যায়ন করে।
+          </p>
+
+          <div className="buttons">
+            <button
+              type="button"
+              className="primary"
+              disabled={!connected || nabr.recording}
+              onClick={start}
+            >
+              তিলাওয়াত শুরু করুন
+            </button>
+            <button type="button" disabled={!nabr.recording} onClick={nabr.stopRecitation}>
+              থামান
+            </button>
+            {nabr.recording && <span className="recording">● লাইভ</span>}
+          </div>
+        </section>
+
+        <section className="panel panel--grow">
+          <h2>তিলাওয়াত ভিউয়ার — আয়াত রং করে দেখানো</h2>
+
+          <div className="field-grid">
+            <label className="field">
+              <span>যে আয়াত থেকে</span>
+              <input
+                type="number"
+                min={1}
+                max={maxVerses}
+                value={fromVerse}
+                onChange={(event) => setFromVerse(Number(event.target.value))}
+              />
+            </label>
+            <label className="field">
+              <span>যে আয়াত পর্যন্ত</span>
+              <input
+                type="number"
+                min={1}
+                max={maxVerses}
+                value={toVerse}
+                onChange={(event) => setToVerse(Number(event.target.value))}
+              />
+            </label>
+          </div>
+
+          <div className="reader-title">
+            <span className="reader-title__name">{surahLabel(chapter)}</span>
+            <span className="muted small">
+              আয়াত {readerFrom}–{readerTo}
+            </span>
+          </div>
+
+          <div className="legend">
+            {LEGEND.map((entry) => (
+              <span key={entry.className} className="legend__item">
+                <span className={`legend__swatch ${entry.className}`} />
+                {entry.label}
+              </span>
+            ))}
+          </div>
+
+          <QuranReader
+            chapter={chapter}
+            fromVerse={readerFrom}
+            toVerse={readerTo}
+            feedback={feedback}
+          />
+
+          <div className="stats">
+            <div>
+              <span className="stats__label">অবস্থান</span>
+              <span className="stats__value">
+                {feedback.chapter}:{feedback.verse}.{feedback.word}
+              </span>
+            </div>
+            <div>
+              <span className="stats__label">exit_code</span>
+              <span className="stats__value">{feedback.exitCode ?? "—"}</span>
+            </div>
+            <div>
+              <span className="stats__label">সেশন</span>
+              <span className="stats__value">{nabr.session.sessionId ?? "—"}</span>
+            </div>
+            <div>
+              <span className="stats__label">websocket_id</span>
+              <span className="stats__value">{nabr.session.websocketId ?? "—"}</span>
+            </div>
+            <div>
+              <span className="stats__label">ক্রেডিট</span>
+              <span className="stats__value">{nabr.session.creditsBalance ?? "—"}</span>
+            </div>
+            <div>
+              <span className="stats__label">ASR কল</span>
+              <span className="stats__value">{nabr.session.asrCallCount ?? "—"}</span>
+            </div>
+          </div>
+
+          {nabr.exitCodeLabel && <p className="muted small">{nabr.exitCodeLabel}</p>}
+          {feedback.searching && (
+            <div className="badge badge--pending">
+              কুরআনে স্থান খোঁজা হচ্ছে — নিচের শোনা শব্দগুলো শুধু সম্ভাব্য (কনফার্ম নয়)।
+            </div>
+          )}
+          {feedback.surahEnded && (
+            <div className="badge badge--success">
+              সূরার সমাপ্তি — মূল্যায়ন শেষ হওয়া পর্যন্ত স্ট্রিম চালু রাখুন।
+            </div>
+          )}
+
+          <div className="group">
+            <div className="group__title">
+              নিশ্চিত শব্দ
+              <span className="count">{feedback.confirmed.length}</span>
+            </div>
+            <Words words={feedback.confirmed} variant="confirmed" textOf={textOf} />
+          </div>
+
+          <div className="group">
+            <div className="group__title">
+              শোনা হচ্ছে (নিশ্চিত নয়)
+              <span className="count">{feedback.pending.length}</span>
+            </div>
+            <Words words={feedback.pending} variant="pending" textOf={textOf} />
+          </div>
+
+          <div className="group">
+            <div className="group__title">
+              বাদ পড়েছে (হিফয)
+              <span className="count">{feedback.skipped.length}</span>
+            </div>
+            <Words words={feedback.skipped} variant="skipped" textOf={textOf} />
+          </div>
+        </section>
+
+        <section className="panel">
+          <h2>তাজবীদ ফিডব্যাক</h2>
+
+          <div className="rules-legend">
+            {TAJWEED_RULES.map((rule) => (
+              <div key={rule.key} className="rule">
+                <div className="rule__head">
+                  <span className="rule__name">{rule.bengali}</span>
+                  <span className="rule__latin">{rule.latin}</span>
+                </div>
+                <p className="muted small">{rule.description}</p>
+              </div>
+            ))}
+          </div>
+
+          {activeGroups.length === 0 && (
+            <p className="muted small">এখনো কোনো তাজবীদ ভুল পাওয়া যায়নি।</p>
+          )}
+          {activeGroups.map((group) => (
+            <TajweedGroup key={group.rule.key} group={group} textOf={textOf} />
+          ))}
+
+          <SubstitutionList items={feedback.substituted} textOf={textOf} />
+
+          <h2>ইভেন্ট লগ</h2>
+          {nabr.log.length === 0 ? (
+            <p className="muted small">এখনো কোনো ইভেন্ট নেই।</p>
+          ) : (
+            <ul className="log">
+              {nabr.log.map((entry) => (
+                <li key={entry.id} className={`log__item log__item--${entry.tone}`}>
+                  <span className="log__time">{entry.time}</span>
+                  <span>{entry.text}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}
+
+export default App;
