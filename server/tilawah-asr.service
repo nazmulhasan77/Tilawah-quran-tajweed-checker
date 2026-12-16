@@ -1,0 +1,22 @@
+[Unit]
+Description=Tilawah Quran ASR (faster-whisper)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/tilawah-asr
+Environment=ASR_MODEL=OdyAsh/faster-whisper-base-ar-quran
+Environment=ASR_DEVICE=cpu
+Environment=ASR_COMPUTE=int8
+Environment=ASR_THREADS=1
+Environment=ASR_LANGUAGE=ar
+Environment=HF_HOME=/opt/tilawah-asr/.cache
+ExecStart=/opt/tilawah-asr/.venv/bin/uvicorn asr_server:app --host 127.0.0.1 --port 8001 --ws-ping-interval 30 --ws-ping-timeout 60
+Restart=always
+RestartSec=3
+MemoryMax=900M
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

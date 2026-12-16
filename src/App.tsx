@@ -21,7 +21,7 @@ import "./App.css";
 
 type WordRef = { chapter: number; verse: number; word: number };
 type TextOf = (word: WordRef) => string | undefined;
-type Engine = "nabr" | "local";
+type Engine = "nabr" | "local" | "server";
 
 const LANGUAGES: { value: NabrLanguage; label: string }[] = [
   { value: "ar", label: "আরবি" },
@@ -41,7 +41,7 @@ const STATUS_LABELS = {
 
 const LOCAL_STATUS_LABELS: Record<LocalEngineStatus, string> = {
   idle: "নিষ্ক্রিয়",
-  loading: "মডেল লোড হচ্ছে…",
+  loading: "লোড হচ্ছে…",
   ready: "প্রস্তুত",
   recording: "শুনছে",
   error: "ত্রুটি",
@@ -59,6 +59,14 @@ const LEGEND: { className: string; label: string }[] = [
   { className: "ayah-word--substituted", label: "পরিবর্তিত শব্দ" },
   { className: "ayah-word--skipped", label: "বাদ পড়েছে" },
 ];
+
+function defaultServerUrl(): string {
+  const env = import.meta.env.VITE_ASR_WS_URL as string | undefined;
+  if (env) return env;
+  if (typeof window === "undefined") return "ws://127.0.0.1:8001/ws";
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${window.location.host}/asr/ws`;
+}
 
 function Words({
   words,
@@ -223,11 +231,14 @@ function App() {
   const [toVerse, setToVerse] = useState(7);
   const [localModel, setLocalModel] = useState(DEFAULT_LOCAL_MODEL);
   const [localDevice, setLocalDevice] = useState<LocalDevice>("webgpu");
+  const [serverUrl, setServerUrl] = useState(defaultServerUrl);
 
   const nabr = useNabr({ apiKey, lang });
   const local = useLocalRecitation();
-  const isLocal = engine === "local";
-  const feedback = isLocal ? local.feedback : nabr.feedback;
+  const isBrowser = engine === "local";
+  const isServer = engine === "server";
+  const isLocalFamily = isBrowser || isServer;
+  const feedback = isLocalFamily ? local.feedback : nabr.feedback;
   const connected = nabr.status === "connected";
 
   const maxVerses = surahVerses(chapter) || 1;
@@ -282,41 +293,51 @@ function App() {
     });
   };
 
-  const startLocal = () => {
+  const startEngine = () => {
     void local.start({
       chapter,
       fromVerse: readerFrom,
       toVerse: readerTo,
+      mode: isServer ? "server" : "browser",
+      serverUrl,
       model: localModel,
       device: localDevice,
+      // ১ কোর VPS-এ ছোট জানালা দ্রুত ফেরত দেয়; ব্রাউজারে বড় জানালা ঠিক আছে।
+      windowSeconds: isServer ? 8 : 14,
+      intervalMs: isServer ? 3000 : 2500,
     });
   };
+
+  const engineDescription = isServer ? (
+    <>
+      নিজস্ব <strong>VPS সার্ভার</strong> ইঞ্জিন — কুরআনের জন্য ফাইন-টিউনড Whisper মডেল
+      (faster-whisper) আপনার সার্ভারে চলে, শুধু অডিও-জানালা পাঠানো হয়। Nabr-এর মতো আচরণ,
+      কিন্তু প্রতি-অনুরোধে API বিল নেই।
+    </>
+  ) : isBrowser ? (
+    <>
+      নিজস্ব <strong>লোকাল</strong> ইঞ্জিন — Whisper ONNX মডেল সরাসরি ব্রাউজারে
+      (WebGPU/WASM) চলে, কোনো সার্ভার বা API বিল নেই।
+    </>
+  ) : (
+    <>
+      মাইক্রোফোনের অডিও <code>wss://api.qurani.ai/v2</code>-তে পাঠিয়ে নিশ্চিত শব্দ, শোনা
+      হচ্ছে এমন শব্দ ও তাজবীদ ভুল রিয়েল-টাইমে দেখানো হয়।
+    </>
+  );
 
   return (
     <div className="app">
       <header className="header">
         <div>
           <h1>তিলাওয়াত — কুরআন তাজবীদ চেকার</h1>
-          <p className="muted">
-            {isLocal ? (
-              <>
-                নিজস্ব লোকাল ইঞ্জিন — Whisper ONNX মডেল সরাসরি ব্রাউজারে (WebGPU/WASM) চলে,
-                কোনো সার্ভার বা API বিল নেই। নিশ্চিত/শোনা/বাদ শব্দ রিয়েল-টাইমে আয়াতে রং হয়ে
-                দেখায়।
-              </>
-            ) : (
-              <>
-                মাইক্রোফোনের অডিও <code>wss://api.qurani.ai/v2</code>-তে পাঠিয়ে নিশ্চিত শব্দ,
-                শোনা হচ্ছে এমন শব্দ ও তাজবীদ ভুল রিয়েল-টাইমে দেখানো হয়।
-              </>
-            )}
-          </p>
+          <p className="muted">{engineDescription}</p>
         </div>
         <div className="header__actions">
-          <span className={`pill pill--${isLocal ? local.status : nabr.status}`}>
-            {isLocal ? LOCAL_STATUS_LABELS[local.status] : STATUS_LABELS[nabr.status]}
+          <span className={`pill pill--${isLocalFamily ? local.status : nabr.status}`}>
+            {isLocalFamily ? LOCAL_STATUS_LABELS[local.status] : STATUS_LABELS[nabr.status]}
           </span>
-          {isLocal ? (
+          {isLocalFamily ? (
             local.recording && <span className="recording">● লাইভ</span>
           ) : connected ? (
             <button type="button" onClick={nabr.disconnect}>
@@ -330,8 +351,8 @@ function App() {
         </div>
       </header>
 
-      {(isLocal ? local.errorMessage : nabr.errorMessage) && (
-        <div className="alert">{isLocal ? local.errorMessage : nabr.errorMessage}</div>
+      {(isLocalFamily ? local.errorMessage : nabr.errorMessage) && (
+        <div className="alert">{isLocalFamily ? local.errorMessage : nabr.errorMessage}</div>
       )}
 
       <div className="layout">
@@ -345,16 +366,25 @@ function App() {
                 <input
                   type="radio"
                   name="engine"
-                  checked={isLocal}
+                  checked={isBrowser}
                   onChange={() => setEngine("local")}
                 />
-                লোকাল (ফ্রি)
+                ব্রাউজার (ফ্রি)
               </label>
               <label>
                 <input
                   type="radio"
                   name="engine"
-                  checked={!isLocal}
+                  checked={isServer}
+                  onChange={() => setEngine("server")}
+                />
+                সার্ভার (VPS)
+              </label>
+              <label>
+                <input
+                  type="radio"
+                  name="engine"
+                  checked={engine === "nabr"}
                   onChange={() => setEngine("nabr")}
                 />
                 Nabr API
@@ -376,34 +406,49 @@ function App() {
             </select>
           </label>
 
-          {isLocal ? (
+          {isLocalFamily ? (
             <>
-              <label className="field">
-                <span>মডেল</span>
-                <select
-                  value={localModel}
-                  onChange={(event) => setLocalModel(event.target.value)}
-                >
-                  {LOCAL_MODELS.map((entry) => (
-                    <option key={entry.id} value={entry.id}>
-                      {entry.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="field">
-                <span>ডিভাইস</span>
-                <select
-                  value={localDevice}
-                  onChange={(event) => setLocalDevice(event.target.value as LocalDevice)}
-                >
-                  {DEVICES.map((entry) => (
-                    <option key={entry.value} value={entry.value}>
-                      {entry.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              {isBrowser && (
+                <>
+                  <label className="field">
+                    <span>মডেল</span>
+                    <select
+                      value={localModel}
+                      onChange={(event) => setLocalModel(event.target.value)}
+                    >
+                      {LOCAL_MODELS.map((entry) => (
+                        <option key={entry.id} value={entry.id}>
+                          {entry.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="field">
+                    <span>ডিভাইস</span>
+                    <select
+                      value={localDevice}
+                      onChange={(event) => setLocalDevice(event.target.value as LocalDevice)}
+                    >
+                      {DEVICES.map((entry) => (
+                        <option key={entry.value} value={entry.value}>
+                          {entry.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </>
+              )}
+              {isServer && (
+                <label className="field">
+                  <span>সার্ভার WebSocket URL</span>
+                  <input
+                    type="text"
+                    value={serverUrl}
+                    placeholder="wss://iqc.butterflydevs.top/asr/ws"
+                    onChange={(event) => setServerUrl(event.target.value)}
+                  />
+                </label>
+              )}
               <div className="field-grid">
                 <label className="field">
                   <span>যে আয়াত থেকে</span>
@@ -428,18 +473,32 @@ function App() {
               </div>
               {local.progress && <p className="muted small">{local.progress}</p>}
               <p className="muted small">
-                প্রথমবার মডেল ডাউনলোড হবে (একবারই, ব্রাউজারে ক্যাশ হয়ে থাকে)। GPU না থাকলে
-                ডিভাইস "CPU (WASM)" বাছুন। তাজবীদ-ভুল শনাক্তকরণ পরের ধাপের কাজ — এখন শব্দ
-                মেলানো ও রং দেখানো হচ্ছে।
+                {isServer ? (
+                  <>
+                    অডিও-জানালা আপনার VPS-এর ASR সার্ভারে (faster-whisper) পাঠানো হয়, সেখানে
+                    ট্রান্সক্রিপ্ট হয়ে শব্দ মিলিয়ে রং দেখানো হয়। সার্ভার সেটআপ: দেখুন{" "}
+                    <code>server/README.md</code>।
+                  </>
+                ) : (
+                  <>
+                    প্রথমবার মডেল ডাউনলোড হবে (একবারই, ব্রাউজারে ক্যাশ হয়ে থাকে)। GPU না
+                    থাকলে ডিভাইস "CPU (WASM)" বাছুন।
+                  </>
+                )}{" "}
+                তাজবীদ-ভুল শনাক্তকরণ পরের ধাপের কাজ — এখন শব্দ মেলানো ও রং দেখানো হচ্ছে।
               </p>
               <div className="buttons">
                 <button
                   type="button"
                   className="primary"
                   disabled={local.recording || local.status === "loading"}
-                  onClick={startLocal}
+                  onClick={startEngine}
                 >
-                  {local.status === "loading" ? "মডেল লোড হচ্ছে…" : "তিলাওয়াত শুরু করুন"}
+                  {local.status === "loading"
+                    ? isServer
+                      ? "সার্ভারে সংযোগ হচ্ছে…"
+                      : "মডেল লোড হচ্ছে…"
+                    : "তিলাওয়াত শুরু করুন"}
                 </button>
                 <button type="button" disabled={!local.recording} onClick={local.stop}>
                   থামান
@@ -627,10 +686,10 @@ function App() {
               <span className="stats__label">বাদ</span>
               <span className="stats__value">{feedback.skipped.length}</span>
             </div>
-            {isLocal ? (
+            {isLocalFamily ? (
               <div>
                 <span className="stats__label">ইঞ্জিন</span>
-                <span className="stats__value">{localDevice}</span>
+                <span className="stats__value">{isServer ? "সার্ভার (VPS)" : localDevice}</span>
               </div>
             ) : (
               <>
@@ -646,7 +705,7 @@ function App() {
             )}
           </div>
 
-          {!isLocal && nabr.exitCodeLabel && (
+          {!isLocalFamily && nabr.exitCodeLabel && (
             <p className="muted small">{nabr.exitCodeLabel}</p>
           )}
           {feedback.searching && (
@@ -702,8 +761,8 @@ function App() {
 
           {activeGroups.length === 0 && (
             <p className="muted small">
-              {isLocal
-                ? "লোকাল ইঞ্জিন এখনো তাজবীদ-ভুল বিশ্লেষণ করে না (পরের ধাপ)। উপরের নিয়মগুলো দেখানো হচ্ছে কোনগুলো আসবে।"
+              {isLocalFamily
+                ? "নিজস্ব ইঞ্জিন এখনো তাজবীদ-ভুল বিশ্লেষণ করে না (পরের ধাপ)। উপরের নিয়মগুলো দেখানো হচ্ছে কোনগুলো আসবে।"
                 : "এখনো কোনো তাজবীদ ভুল পাওয়া যায়নি।"}
             </p>
           )}
@@ -714,11 +773,11 @@ function App() {
           <SubstitutionList items={feedback.substituted} textOf={textOf} />
 
           <h2>ইভেন্ট লগ</h2>
-          {(isLocal ? local.log : nabr.log).length === 0 ? (
+          {(isLocalFamily ? local.log : nabr.log).length === 0 ? (
             <p className="muted small">এখনো কোনো ইভেন্ট নেই।</p>
           ) : (
             <ul className="log">
-              {(isLocal ? local.log : nabr.log).map((entry) => (
+              {(isLocalFamily ? local.log : nabr.log).map((entry) => (
                 <li key={entry.id} className={`log__item log__item--${entry.tone}`}>
                   <span className="log__time">{entry.time}</span>
                   <span>{entry.text}</span>

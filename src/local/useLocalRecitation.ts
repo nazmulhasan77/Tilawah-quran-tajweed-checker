@@ -1,23 +1,26 @@
 /**
- * ব্রাউজারে-চলা নিজস্ব তিলাওয়াত ইঞ্জিন।
+ * নিজস্ব তিলাওয়াত ইঞ্জিন (ব্রাউজার অথবা VPS সার্ভার)।
  *
- * Nabr-এর মতো কোনো সার্ভারে অডিও পাঠানো হয় না — Whisper ONNX মডেল
- * (transformers.js) সরাসরি ব্রাউজারে (WebGPU, নাহলে WASM) চলে। প্রতিবার
- * সাম্প্রতিক অডিও-জানালা ট্রান্সক্রিপ্ট করে প্রত্যাশিত আয়াতের শব্দের সাথে
- * মিলিয়ে `RecitationFeedback`-এর মতো ফলাফল তৈরি করা হয়, যাতে বিদ্যমান
- * QuranReader/UI কোড অপরিবর্তিত থাকে।
+ * দুই মোড আছে:
+ *  - "browser": Whisper ONNX মডেল (transformers.js) সরাসরি ব্রাউজারে চলে।
+ *  - "server" : সাম্প্রতিক অডিও-জানালা নিজের VPS-এ WebSocket দিয়ে পাঠানো হয়,
+ *               সেখানে faster-whisper ট্রান্সক্রিপ্ট করে শুধু টেক্সট ফেরত দেয়।
+ *
+ * দুই ক্ষেত্রেই শব্দ মেলানো (alignRecitation) ও `RecitationFeedback` তৈরি
+ * একই থাকে, তাই বিদ্যমান QuranReader/UI অপরিবর্তিত।
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { pipeline } from "@huggingface/transformers";
 import { fetchVerseWords, verseKey } from "../nabr/quranText";
+import { floatToPcm16, pcmToWav } from "../nabr/wav";
 import type { LogEntry, RecitationFeedback } from "../nabr/useNabr";
 import type { QRCWord } from "../nabr/types";
 import { alignRecitation, toExpectedWord, type ExpectedWord, type LocalWordStatus } from "./matchWords";
 
 const SAMPLE_RATE = 16_000;
-/** একবারে কত সেকেন্ডের শেষ অডিও ট্রান্সক্রিপ্ট করা হবে। */
+/** একবারে কত সেকেন্ডের শেষ অডিও ট্রান্সক্রিপ্ট করা হবে (ডিফল্ট)। */
 const MAX_WINDOW_SECONDS = 14;
-/** কত পরপর ট্রান্সক্রিপ্ট চলবে। */
+/** কত পরপর ট্রান্সক্রিপ্ট চলবে (ডিফল্ট)। */
 const TRANSCRIBE_EVERY_MS = 2500;
 /** এতটুকু অডিও না হলে ট্রান্সক্রিপ্ট করা হয় না। */
 const MIN_AUDIO_SECONDS = 1.2;
@@ -32,6 +35,7 @@ export const LOCAL_MODELS = [
 
 export type LocalDevice = "webgpu" | "wasm";
 export type LocalDtype = "fp32" | "q8" | "q4";
+export type LocalMode = "browser" | "server";
 
 export type LocalEngineStatus =
   | "idle"
@@ -44,15 +48,28 @@ export type LocalRecitationOptions = {
   chapter: number;
   fromVerse: number;
   toVerse: number;
+  /** কোথায় computation হবে — ব্রাউজারে না নিজের সার্ভারে। */
+  mode?: LocalMode;
+  /** server মোডে WebSocket URL, যেমন wss://iqc.butterflydevs.top/asr/ws */
+  serverUrl?: string;
   model?: string;
   device?: LocalDevice;
   dtype?: LocalDtype;
+  /** সাম্প্রতিক কত সেকেন্ডের অডিও ট্রান্সক্রিপ্ট হবে। */
+  windowSeconds?: number;
+  /** কত পরপর ট্রান্সক্রিপ্ট হবে (মিলিসেকেন্ড)। */
+  intervalMs?: number;
 };
 
 type Transcriber = (
   audio: Float32Array,
   options?: { language?: string; task?: string },
 ) => Promise<{ text: string }>;
+
+type Pending = {
+  resolve: (result: { text: string }) => void;
+  reject: (error: Error) => void;
+};
 
 const emptyFeedback = (): RecitationFeedback => ({
   searching: false,
@@ -85,6 +102,7 @@ export function useLocalRecitation() {
   const [engineReady, setEngineReady] = useState(false);
 
   const transcriberRef = useRef<Transcriber | null>(null);
+  const loadedModeRef = useRef<LocalMode | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const nodesRef = useRef<{
@@ -99,6 +117,16 @@ export function useLocalRecitation() {
   const cursorRef = useRef(0);
   const timerRef = useRef<number | null>(null);
   const busyRef = useRef(false);
+
+  // server মোডের জন্য WebSocket ও একটু-একটা অপেক্ষমাণ অনুরোধ।
+  const serverSocketRef = useRef<WebSocket | null>(null);
+  const serverPendingRef = useRef<Pending[]>([]);
+
+  // প্রতি রানে বদলানো যাওয়া সেটিং।
+  const windowSamplesRef = useRef(MAX_WINDOW_SECONDS * SAMPLE_RATE);
+  const minSamplesRef = useRef(MIN_AUDIO_SECONDS * SAMPLE_RATE);
+  const intervalRef = useRef(TRANSCRIBE_EVERY_MS);
+
   const logIdRef = useRef(0);
 
   const appendLog = useCallback((text: string, tone: LogEntry["tone"] = "info") => {
@@ -141,6 +169,15 @@ export function useLocalRecitation() {
     });
   }, []);
 
+  const closeServer = useCallback(() => {
+    const socket = serverSocketRef.current;
+    serverSocketRef.current = null;
+    const pending = serverPendingRef.current;
+    serverPendingRef.current = [];
+    pending.forEach((item) => item.reject(new Error("সার্ভার সংযোগ বন্ধ")));
+    socket?.close();
+  }, []);
+
   const stopAudioCapture = useCallback(() => {
     const { source, processor, mute } = nodesRef.current;
     source?.disconnect();
@@ -163,8 +200,8 @@ export function useLocalRecitation() {
   }, []);
 
   const readWindow = useCallback((): Float32Array | null => {
-    const maxSamples = MAX_WINDOW_SECONDS * SAMPLE_RATE;
-    if (bufferedRef.current < MIN_AUDIO_SECONDS * SAMPLE_RATE) return null;
+    const maxSamples = windowSamplesRef.current;
+    if (bufferedRef.current < minSamplesRef.current) return null;
     const length = Math.min(bufferedRef.current, maxSamples);
     const out = new Float32Array(length);
     let offset = length;
@@ -236,7 +273,7 @@ export function useLocalRecitation() {
       bufferedRef.current += copy.length;
 
       // জানালার বাইরের পুরনো চাঙ্ক বাদ দিই।
-      const maxSamples = MAX_WINDOW_SECONDS * SAMPLE_RATE;
+      const maxSamples = windowSamplesRef.current;
       while (bufferedRef.current - chunksRef.current[0].length >= maxSamples) {
         bufferedRef.current -= chunksRef.current[0].length;
         chunksRef.current.shift();
@@ -250,16 +287,14 @@ export function useLocalRecitation() {
     setRecording(true);
   }, []);
 
-  const loadEngine = useCallback(
-    async (options: LocalRecitationOptions): Promise<Transcriber | null> => {
-      if (transcriberRef.current) return transcriberRef.current;
-
+  /** ব্রাউজারে Whisper ONNX পাইপলাইন প্রস্তুত করে। */
+  const loadBrowserEngine = useCallback(
+    async (options: LocalRecitationOptions): Promise<Transcriber> => {
       const model = options.model ?? DEFAULT_LOCAL_MODEL;
       const hasWebGpu = typeof navigator !== "undefined" && "gpu" in navigator;
       const device: LocalDevice = options.device ?? (hasWebGpu ? "webgpu" : "wasm");
       const dtype: LocalDtype = options.dtype ?? (device === "webgpu" ? "q4" : "q8");
 
-      setStatus("loading");
       setProgress("মডেল প্রস্তুত হচ্ছে…");
       appendLog(`লোকাল ইঞ্জিন লোড হচ্ছে: ${model} (${device}/${dtype})`);
 
@@ -275,18 +310,125 @@ export function useLocalRecitation() {
         },
       });
 
-      const transcriber = pipe as unknown as Transcriber;
+      return pipe as unknown as Transcriber;
+    },
+    [appendLog],
+  );
+
+  /** VPS-এর ASR WebSocket-এ যুক্ত হয়ে একটা transcriber ফাংশন ফেরত দেয়। */
+  const createServerTranscriber = useCallback(
+    (url: string): Promise<Transcriber> => {
+      return new Promise((resolve, reject) => {
+        appendLog(`সার্ভার ইঞ্জিনে সংযোগ করা হচ্ছে: ${url}`);
+        let socket: WebSocket;
+        try {
+          socket = new WebSocket(url);
+        } catch (error) {
+          reject(error instanceof Error ? error : new Error(String(error)));
+          return;
+        }
+        socket.binaryType = "arraybuffer";
+        serverSocketRef.current = socket;
+
+        const transcriber: Transcriber = (audio) =>
+          new Promise<{ text: string }>((resolveText, rejectText) => {
+            const current = serverSocketRef.current;
+            if (!current || current.readyState !== WebSocket.OPEN) {
+              rejectText(new Error("সার্ভার সংযোগ নেই"));
+              return;
+            }
+            serverPendingRef.current.push({ resolve: resolveText, reject: rejectText });
+            current.send(pcmToWav(floatToPcm16(audio)));
+          });
+
+        socket.addEventListener("message", (event) => {
+          let payload: { type?: string; text?: string; message?: string; model?: string };
+          try {
+            payload = JSON.parse(String(event.data));
+          } catch {
+            return;
+          }
+          if (payload.type === "ready") {
+            appendLog(`সার্ভার প্রস্তুত (${payload.model ?? "মডেল"})`, "success");
+            setEngineReady(true);
+            setStatus("ready");
+            resolve(transcriber);
+            return;
+          }
+          const pending = serverPendingRef.current.shift();
+          if (!pending) return;
+          if (payload.type === "text") pending.resolve({ text: payload.text ?? "" });
+          else if (payload.type === "error") {
+            pending.reject(new Error(payload.message ?? "সার্ভার ত্রুটি"));
+          }
+        });
+
+        socket.addEventListener("error", () => {
+          appendLog("সার্ভার WebSocket-এ সমস্যা", "error");
+        });
+        socket.addEventListener("close", () => {
+          serverPendingRef.current.forEach((item) =>
+            item.reject(new Error("সার্ভার সংযোগ বন্ধ")),
+          );
+          serverPendingRef.current = [];
+          if (serverSocketRef.current === socket) serverSocketRef.current = null;
+          if (transcriberRef.current === transcriber) {
+            transcriberRef.current = null;
+            loadedModeRef.current = null;
+          }
+          reject(new Error("সার্ভার সংযোগ বন্ধ হয়েছে"));
+        });
+      });
+    },
+    [appendLog],
+  );
+
+  const loadEngine = useCallback(
+    async (options: LocalRecitationOptions): Promise<Transcriber | null> => {
+      if (transcriberRef.current) return transcriberRef.current;
+      const mode: LocalMode = options.mode ?? "browser";
+
+      setStatus("loading");
+      setErrorMessage(null);
+
+      if (mode === "server") {
+        const url = options.serverUrl?.trim();
+        if (!url) throw new Error("সার্ভার WebSocket URL দেওয়া হয়নি।");
+        setProgress("সার্ভারে সংযোগ হচ্ছে…");
+        const transcriber = await createServerTranscriber(url);
+        transcriberRef.current = transcriber;
+        loadedModeRef.current = mode;
+        setProgress(null);
+        return transcriber;
+      }
+
+      const transcriber = await loadBrowserEngine(options);
       transcriberRef.current = transcriber;
+      loadedModeRef.current = mode;
       setEngineReady(true);
       setProgress(null);
       appendLog("লোকাল ইঞ্জিন প্রস্তুত", "success");
       return transcriber;
     },
-    [appendLog],
+    [appendLog, createServerTranscriber, loadBrowserEngine],
   );
 
   const start = useCallback(
     async (options: LocalRecitationOptions) => {
+      const mode: LocalMode = options.mode ?? "browser";
+      const windowSeconds = options.windowSeconds ?? MAX_WINDOW_SECONDS;
+      windowSamplesRef.current = windowSeconds * SAMPLE_RATE;
+      minSamplesRef.current = Math.min(windowSeconds, MIN_AUDIO_SECONDS) * SAMPLE_RATE;
+      intervalRef.current = options.intervalMs ?? TRANSCRIBE_EVERY_MS;
+
+      // মোড বদলালে পুরনো ইঞ্জিন/সংযোগ বাদ দিই।
+      if (loadedModeRef.current && loadedModeRef.current !== mode) {
+        closeServer();
+        transcriberRef.current = null;
+        loadedModeRef.current = null;
+        setEngineReady(false);
+      }
+
       setErrorMessage(null);
       setFeedback(emptyFeedback());
       statusesRef.current = [];
@@ -330,8 +472,11 @@ export function useLocalRecitation() {
 
         timerRef.current = window.setInterval(() => {
           void transcribeOnce();
-        }, TRANSCRIBE_EVERY_MS);
-        appendLog("শোনা শুরু — মাইক চালু", "success");
+        }, intervalRef.current);
+        appendLog(
+          mode === "server" ? "শোনা শুরু — VPS সার্ভার" : "শোনা শুরু — ব্রাউজার ইঞ্জিন",
+          "success",
+        );
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         setStatus("error");
@@ -340,20 +485,37 @@ export function useLocalRecitation() {
         stopAudioCapture();
       }
     },
-    [appendLog, loadEngine, publishFeedback, startAudioCapture, stopAudioCapture, transcribeOnce],
+    [
+      appendLog,
+      closeServer,
+      loadEngine,
+      publishFeedback,
+      startAudioCapture,
+      stopAudioCapture,
+      transcribeOnce,
+    ],
   );
 
   const stop = useCallback(() => {
     stopAudioCapture();
-    setStatus(transcriberRef.current ? "ready" : "idle");
+    if (serverSocketRef.current) {
+      closeServer();
+      transcriberRef.current = null;
+      loadedModeRef.current = null;
+      setEngineReady(false);
+      setStatus("idle");
+    } else {
+      setStatus(transcriberRef.current ? "ready" : "idle");
+    }
     appendLog("থামানো হয়েছে");
-  }, [appendLog, stopAudioCapture]);
+  }, [appendLog, closeServer, stopAudioCapture]);
 
   useEffect(
     () => () => {
       stopAudioCapture();
+      closeServer();
     },
-    [stopAudioCapture],
+    [closeServer, stopAudioCapture],
   );
 
   return {

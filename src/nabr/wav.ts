@@ -5,7 +5,7 @@ export const SAMPLE_RATE = 16_000;
 export const WAV_CHUNK_SAMPLES = 3_200;
 
 /** Wrap raw signed 16-bit little-endian samples in a complete WAV file. */
-export function pcmToWav(samples: Int16Array): Uint8Array {
+export function pcmToWav(samples: Int16Array): Uint8Array<ArrayBuffer> {
   const dataBytes = samples.length * 2;
   const buffer = new ArrayBuffer(44 + dataBytes);
   const view = new DataView(buffer);
